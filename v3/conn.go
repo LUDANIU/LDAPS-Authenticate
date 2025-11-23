@@ -97,15 +97,23 @@ type Conn struct {
 	// requestTimeout is loaded atomically
 	// so we need to ensure 64-bit alignment on 32-bit platforms.
 	// https://github.com/go-ldap/ldap/pull/199
-	requestTimeout      int64
-	conn                net.Conn
-	isTLS               bool
-	closing             uint32
-	closeErr            atomic.Value
-	isStartingTLS       bool
-	Debug               debugging
-	chanConfirm         chan struct{}
-	messageContexts     map[int64]*messageContext
+	requestTimeout  int64
+	conn            net.Conn
+	isTLS           bool
+	closing         uint32
+	closeErr        atomic.Value
+	isStartingTLS   bool
+	Debug           debugging
+	chanConfirm     chan struct{}
+	messageContexts map[int64]*messageContext
+	/*
+		主线程调用 sendMessage() 时，会把要发送的请求封装成 messagePacket，通过 chanMessage <- message 投递给后台 goroutine；
+		processMessages() goroutine 从 chanMessage 读取 messagePacket，根据 Op 字段决定行为：
+		MessageRequest: 将 BER 数据包写到网络（TLS）连接上；
+		MessageResponse: 将 reader goroutine 解析到的响应分发给对应请求的 msgCtx.responses；
+		MessageFinish / MessageTimeout / MessageQuit: 处理结束、超时、关闭等控制信号。
+		另一个 goroutine reader() 负责从网络连接读入 LDAP 响应，解析后同样封装成 messagePacket（Op=MessageResponse），再通过 chanMessage <- message 传给 processMessages()。
+	*/
 	chanMessage         chan *messagePacket
 	chanMessageID       chan int64
 	wgClose             sync.WaitGroup
@@ -154,10 +162,17 @@ func DialWithTLSDialer(tlsConfig *tls.Config, dialer *net.Dialer) DialOpt {
 
 // DialContext contains necessary parameters to dial the given ldap URL.
 type DialContext struct {
+	/*
+		用于创建网络连接（拨号）的配置对象。
+		它封装了如何建立 TCP、UDP、Unix 域套接字等网络连接的各种参数，
+		比如超时时间、本地地址、是否启用双栈（IPv4/IPv6）等。
+	*/
 	dialer    *net.Dialer
 	tlsConfig *tls.Config
 }
 
+// 根据给定的 URL，使用 DialContext 中的配置（如超时、TLS）
+// 自动建立对应协议类型的网络连接，支持 ldap、ldaps、cldap 和 ldapi 四种 LDAP 连接方式。
 func (dc *DialContext) dial(u *url.URL) (net.Conn, error) {
 	if u.Scheme == "ldapi" {
 		if u.Path == "" || u.Path == "/" {
@@ -223,6 +238,7 @@ func DialTLS(network, addr string, config *tls.Config) (*Conn, error) {
 }
 
 // DialURL connects to the given ldap URL.
+// 通过 URL 建立 LDAP 连接
 // The following schemas are supported: ldap://, ldaps://, ldapi://,
 // and cldap:// (RFC1798, deprecated but used by Active Directory).
 // On success a new Conn for the connection is returned.
@@ -233,6 +249,7 @@ func DialURL(addr string, opts ...DialOpt) (*Conn, error) {
 	}
 
 	var dc DialContext
+	//配置DialContext的方法，比如可以用来设置tlsConfig、dialer
 	for _, opt := range opts {
 		opt(&dc)
 	}
@@ -345,17 +362,33 @@ func (l *Conn) GetLastError() error {
 
 // StartTLS sends the command to start a TLS session and then creates a new TLS Client
 func (l *Conn) StartTLS(config *tls.Config) error {
+	//
 	if l.isTLS {
 		return NewError(ErrorNetwork, errors.New("ldap: already encrypted"))
 	}
+	// 构造 LDAP 请求的 ASN.1 BER 编码数据包，作为整个消息容器
+	/*
+		tag:ber.TagSequence 表示具体的数据类型为Sequence
+		（在 ASN.1（Abstract Syntax Notation One） 标准中，SEQUENCE 是一种有序的、可包含多种不同类型元素的结构体）
+		Class：ber.ClassUniversal 表示该数据项的类别为通用类
+		tagType：ber.TypeConstructed 编码形式为构造形式
+		value: 通常编码形式为构造类型，通过.AppendChild() 添加的子 Packet传输
 
+		tagType 决定“有没有子节点”
+		tag + classType 决定“这是什么类型的数据
+	*/
 	packet := ber.Encode(ber.ClassUniversal, ber.TypeConstructed, ber.TagSequence, nil, "LDAP Request")
+	// 添加 MessageID 子节点，用于标识本次请求的消息 ID，通过 nextMessageID() 获取唯一递增编号
 	packet.AppendChild(ber.NewInteger(ber.ClassUniversal, ber.TypePrimitive, ber.TagInteger, l.nextMessageID(), "MessageID"))
+	// 创建 StartTLS 扩展请求操作的数据结构（Application 类型，tag 为 ApplicationExtendedRequest）
 	request := ber.Encode(ber.ClassApplication, ber.TypeConstructed, ApplicationExtendedRequest, nil, "Start TLS")
+	// 在扩展请求中添加 OID 字符串，"1.3.6.1.4.1.1466.20037" 是 StartTLS 扩展操作的标准 OID
 	request.AppendChild(ber.NewString(ber.ClassContext, ber.TypePrimitive, 0, "1.3.6.1.4.1.1466.20037", "TLS Extended Command"))
+	// 将构造好的 StartTLS 请求附加到主 LDAP 请求包中
 	packet.AppendChild(request)
+	// 如果启用了调试模式，则打印当前构造的 BER 数据包内容
 	l.Debug.PrintPacket(packet)
-
+	//发送数据包、建立TLS的flag
 	msgCtx, err := l.sendMessageWithFlags(packet, startTLS)
 	if err != nil {
 		return err
@@ -383,8 +416,12 @@ func (l *Conn) StartTLS(config *tls.Config) error {
 	}
 
 	if err := GetLDAPError(packet); err == nil {
+		//基于现有conn建立TLS连接
 		conn := tls.Client(l.conn, config)
-
+		/*
+			执行 TLS 握手：调用 conn.Handshake() 执行实际的 TLS 握手过程
+			错误处理：如果握手失败，关闭连接并返回网络错误
+		*/
 		if connErr := conn.Handshake(); connErr != nil {
 			l.Close()
 			return NewError(ErrorNetwork, fmt.Errorf("TLS handshake failed (%v)", connErr))
@@ -416,28 +453,35 @@ func (l *Conn) sendMessage(packet *ber.Packet) (*messageContext, error) {
 }
 
 func (l *Conn) sendMessageWithFlags(packet *ber.Packet, flags sendMessageFlags) (*messageContext, error) {
+	// 检查连接是否已关闭
 	if l.IsClosing() {
 		return nil, NewError(ErrorNetwork, errors.New("ldap: connection closed"))
 	}
 	l.messageMutex.Lock()
 	l.Debug.Printf("flags&startTLS = %d", flags&startTLS)
+	// 检查连接是否正在启动TLS
 	if l.isStartingTLS {
 		l.messageMutex.Unlock()
 		return nil, NewError(ErrorNetwork, errors.New("ldap: connection is in startls phase"))
 	}
+	//如果想要建立TLS连接
 	if flags&startTLS != 0 {
+		//检查是否有未处理的请求
 		if l.outstandingRequests != 0 {
 			l.messageMutex.Unlock()
 			return nil, NewError(ErrorNetwork, errors.New("ldap: cannot StartTLS with outstanding requests"))
 		}
 		l.isStartingTLS = true
 	}
+	//未处理请求++
 	l.outstandingRequests++
 
 	l.messageMutex.Unlock()
-
+	//创建一个用于接收响应的通道，类型为 *PacketResponse，用于后续接收服务器返回的响应数据
 	responses := make(chan *PacketResponse)
+	//获取消息ID
 	messageID := packet.Children[0].Value.(int64)
+	//创建一个 messagePacket 结构体，用于封装消息数据
 	message := &messagePacket{
 		Op:        MessageRequest,
 		MessageID: messageID,
@@ -510,6 +554,12 @@ func (l *Conn) processMessages() {
 	var messageID int64 = 1
 	for {
 		select {
+		/*
+				某个 goroutine 想要一个唯一的 message ID，于是从 l.chanMessageID 接收；
+			后台 goroutine 的 select 检测到 l.chanMessageID 有接收者（即 channel 可写）；
+			执行 l.chanMessageID <- messageID，把当前 ID 发过去；
+			立即执行 messageID++，为下一次分配做准备。
+		*/
 		case l.chanMessageID <- messageID:
 			messageID++
 		case message := <-l.chanMessage:
@@ -587,8 +637,14 @@ func (l *Conn) processMessages() {
 }
 
 func (l *Conn) reader() {
+	//用于标记是否是“干净退出”（例如在 StartTLS 升级时），避免不必要的连接关闭。
 	cleanstop := false
+	//定义一个延迟执行的匿名函数，在 reader() 返回前执行，用于资源清理和错误恢复。
 	defer func() {
+		/*
+			使用 recover() 捕获当前 goroutine 中可能发生的 panic（如 BER 解析崩溃）。
+			如果有 panic（err != nil），进入错误处理。
+		*/
 		if err := recover(); err != nil {
 			l.err = fmt.Errorf("ldap: recovered panic in reader: %v", err)
 		}
@@ -596,13 +652,15 @@ func (l *Conn) reader() {
 			l.Close()
 		}
 	}()
-
+	//将底层网络连接 l.conn（类型为 net.Conn）包装成带缓冲的读取器 *bufio.Reader
 	bufConn := bufio.NewReader(l.conn)
 	for {
+		//是否需要干净退出
 		if cleanstop {
 			l.Debug.Printf("reader clean stopping (without closing the connection)")
 			return
 		}
+		//从缓冲读取器中读取并解析一个完整的 LDAP BER 编码数据包
 		packet, err := ber.ReadPacket(bufConn)
 		if err != nil {
 			// A read error is expected here if we are closing the connection...
@@ -615,20 +673,35 @@ func (l *Conn) reader() {
 		if err := addLDAPDescriptions(packet); err != nil {
 			l.Debug.Printf("descriptions error: %s", err)
 		}
+		/*
+			LDAP 响应包必须至少包含一个子节点（通常是 MessageID）。
+			如果没有子节点，视为无效包，跳过本次循环，继续读下一个。
+		*/
 		if len(packet.Children) == 0 {
 			l.Debug.Printf("Received bad ldap packet")
 			continue
 		}
+		/*
+			检查是否正处于 StartTLS 升级过程中。
+			如果是，设置 cleanstop = true，将在下一轮循环中干净退出。
+		*/
 		l.messageMutex.Lock()
 		if l.isStartingTLS {
 			cleanstop = true
 		}
 		l.messageMutex.Unlock()
+		/*
+			构造一个内部消息对象 messagePacket：
+			Op: MessageResponse：表示这是一个服务器响应；
+			MessageID：取第一个子节点的值（LDAP 协议规定第一个字段是整型 MessageID），并断言为 int64；
+			Packet：保存原始解析后的 BER 包。
+		*/
 		message := &messagePacket{
 			Op:        MessageResponse,
 			MessageID: packet.Children[0].Value.(int64),
 			Packet:    packet,
 		}
+		//调用 l.sendProcessMessage(message) 将消息发送到主消息通道
 		if !l.sendProcessMessage(message) {
 			return
 		}
